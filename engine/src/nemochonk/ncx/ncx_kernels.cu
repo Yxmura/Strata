@@ -1716,6 +1716,35 @@ int gemv_bench_main() {
                     run(nm, [&](int i) { hipq::launch_h<false, __nv_bfloat16>(rw, x16 != 0, q[(size_t)i], sc[(size_t)i], x, s.N, s.K, fw, 0.f, y, 0); });
                 }
         }
+        // sp-head: M-row sweep on the shapes a verify window actually runs (the lm head and one trunk
+        // projection): the engine's one-pass dg (k_dm_prep + k_gemv_q8dg), the shared-memory dm fallback,
+        // the xprep + k_gemv_q8 lane (what LinearDrafter::run_head uses), the fused M=1 kernel, and, when
+        // NCX_HIP_LDS_TB=1, the LDS TB variant. Same rotating buffers, so the numbers compare.
+        if (s.K == 3072 && (s.N == 262144 || s.N == 4096)) {
+            dm_init_slots(nullptr);
+            __nv_bfloat16* x8 = nullptr; float* xh = nullptr; float* yf = nullptr;
+            cudaMalloc(&x8, (size_t)8 * s.K * 2);
+            cudaMalloc(&xh, (size_t)8 * s.K * 4);
+            cudaMalloc(&yf, (size_t)8 * s.N * 4);
+            std::vector<uint16_t> hx8((size_t)8 * s.K);
+            for (size_t i = 0; i < hx8.size(); ++i) { const float f = 0.5f * std::sin(0.37f * (float)i); uint32_t u; std::memcpy(&u, &f, 4); hx8[i] = (uint16_t)(u >> 16); }
+            cudaMemcpy(x8, hx8.data(), hx8.size() * 2, cudaMemcpyHostToDevice);
+            for (int m : {1, 2, 3, 4, 5, 8}) {
+                char nm[64];
+                std::snprintf(nm, sizeof nm, "M=%d dm dg one-pass", m);
+                run(nm, [&](int i) { sm86q::launch_dm<false, float>(q[(size_t)i], sc[(size_t)i], x8, m, s.N, s.K, fw, 0.f, yf, 0); });
+                std::snprintf(nm, sizeof nm, "M=%d dm smem", m);
+                run(nm, [&](int i) { sm86q::launch_dm_k<3072, false, float>(q[(size_t)i], sc[(size_t)i], x8, m, s.N, fw, 0.f, yf, 0); });
+                std::snprintf(nm, sizeof nm, "M=%d q8 xprep", m);
+                run(nm, [&](int i) { launch_xprep(x8, m, s.K, fw, xh, 0); launch_gemv_q8_f32(q[(size_t)i], sc[(size_t)i], xh, m, s.N, s.K, yf, 0); });
+                if (m == 1) run("M=1 q8f fused", [&](int i) { gemv_fused_dispatch<false, float>(q[(size_t)i], sc[(size_t)i], x8, s.N, s.K, fw, 0.f, yf, 0); });
+                if (hipq::lds_tb_mode() > 0 && (m >= 2 || hipq::lds_tb_mode() >= 2)) {
+                    std::snprintf(nm, sizeof nm, "M=%d hip lds_tb", m);
+                    run(nm, [&](int i) { hipq::try_launch_lds_tb<DC_S8, false, float>(q[(size_t)i], sc[(size_t)i], nullptr, nullptr, x8, m, s.N, s.K, fw, 0.f, yf, 0); });
+                }
+            }
+            cudaFree(x8); cudaFree(xh); cudaFree(yf);
+        }
         for (int i = 0; i < nb; ++i) { cudaFree(q[(size_t)i]); cudaFree(sc[(size_t)i]); }
         cudaFree(x);
         cudaFree(y);
