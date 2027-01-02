@@ -6947,8 +6947,18 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     const size_t hot_base = tier.slot_off[0];
     const size_t hot_end = tier.slot_off[(size_t)tier.nhot_active - 1] + tier.slot_cap[(size_t)tier.nhot_active - 1];
     const size_t hot_span = hot_end > hot_base ? hot_end - hot_base : 0;
-    const int default_stage = small_vram ? std::min(16, std::max(8, tier.nhot_active / 24)) : 64;
-    const int stage_n = std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : default_stage;
+    // Deeper staging hides H2D copy latency behind compute: on gfx1100 (32 GiB) 512 slots measured
+    // +8.5% prefill 4K / +5.1% 16K vs the old fixed 64 with bit-identical tokens, while 1024 regresses
+    // (restore traffic from the extra evictions eats the gain). Scale with the hot pool, clamp at 512,
+    // and keep the default within a quarter of the borrow budget so the fit check below never falls
+    // back to the plain path on smaller cards. Explicit NCX_PP_STAGE keeps its old meaning.
+    const int default_stage = small_vram ? std::min(16, std::max(8, tier.nhot_active / 24))
+                                         : std::min(512, std::max(64, tier.nhot_active / 12));
+    int stage_n = std::getenv("NCX_PP_STAGE") ? std::atoi(std::getenv("NCX_PP_STAGE")) : default_stage;
+    if (!std::getenv("NCX_PP_STAGE")) {
+        const size_t fit = (size_t)((0.25 * frac * (double)hot_span) / (double)std::max<size_t>(1, tier.slot_bytes));
+        stage_n = (int)std::min<size_t>((size_t)std::max(0, stage_n), fit);
+    }
     const size_t extra = (size_t)std::max(0, stage_n) * tier.slot_bytes;
     int T = std::min(std::max(pp_max, tmax), n_tokens);
     // Align chunk size T to multiple of 64 when > tmax
